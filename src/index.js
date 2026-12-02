@@ -6,6 +6,95 @@ const _parallel = require( 'async.parallellimit' )
 _dasu.follow = true
 _dasu.debug = false
 
+const DEFAULT_MAX_HEADER_SIZE = 131072 // 128 KB (YouTube response headers can exceed Node's 16 KB default)
+
+function _request ( params, callback, redirectCount ) {
+  if ( !( typeof process !== 'undefined' && process.versions && process.versions.node ) ) {
+    return _dasu.req( params, callback )
+  }
+
+  const redirects = redirectCount || 0
+  const http = require( 'http' )
+  const https = require( 'https' )
+  const zlib = require( 'zlib' )
+
+  let protocol = params.protocol || 'https:'
+  if ( protocol.slice( -1 ) !== ':' ) protocol += ':'
+  const client = protocol === 'https:' ? https : http
+
+  const reqOpts = {
+    protocol: protocol,
+    host: params.host,
+    hostname: params.hostname || params.host,
+    port: params.port || undefined,
+    path: params.path || '/',
+    method: params.method || 'GET',
+    headers: Object.assign( {}, params.headers || {} ),
+    maxHeaderSize: params.maxHeaderSize || DEFAULT_MAX_HEADER_SIZE
+  }
+
+  let done = false
+  function finish ( err, res, body ) {
+    if ( done ) return
+    done = true
+    callback( err, res, body )
+  }
+
+  const req = client.request( reqOpts, function ( res ) {
+    const status = res.statusCode
+    if ( status >= 300 && status < 400 && res.headers && res.headers.location && redirects < 3 ) {
+      res.resume()
+      const base = protocol + '//' + ( reqOpts.hostname || reqOpts.host ) + ( reqOpts.port ? ':' + reqOpts.port : '' ) + reqOpts.path
+      const nextUrl = new URL( res.headers.location, base )
+      const nextParams = {
+        protocol: nextUrl.protocol,
+        host: nextUrl.host,
+        hostname: nextUrl.hostname,
+        port: nextUrl.port || undefined,
+        path: nextUrl.pathname + nextUrl.search,
+        method: reqOpts.method,
+        headers: Object.assign( {}, reqOpts.headers ),
+        maxHeaderSize: reqOpts.maxHeaderSize
+      }
+      return _request( nextParams, callback, redirects + 1 )
+    }
+
+    let stream = res
+    const encoding = ( res.headers[ 'content-encoding' ] || '' ).toLowerCase()
+    if ( encoding === 'gzip' && zlib.createGunzip ) {
+      stream = res.pipe( zlib.createGunzip() )
+    } else if ( encoding === 'deflate' && zlib.createInflate ) {
+      stream = res.pipe( zlib.createInflate() )
+    } else if ( encoding === 'br' && zlib.createBrotliDecompress ) {
+      stream = res.pipe( zlib.createBrotliDecompress() )
+    }
+
+    const chunks = []
+    if ( stream !== res ) {
+      res.on( 'error', function ( err ) {
+        finish( err )
+      } )
+    }
+    stream.on( 'data', function ( chunk ) {
+      chunks.push( Buffer.isBuffer( chunk ) ? chunk : Buffer.from( chunk ) )
+    } )
+    stream.on( 'error', function ( err ) {
+      finish( err )
+    } )
+    stream.on( 'end', function () {
+      const body = Buffer.concat( chunks ).toString( 'utf8' )
+      res.status = res.statusCode
+      res.responseText = body
+      finish( null, res, body )
+    } )
+  } )
+
+  req.on( 'error', function ( err ) {
+    finish( err )
+  } )
+  req.end()
+}
+
 const { _getScripts, _findLine, _between } = require( './util.js' )
 
 const MAX_RETRY_ATTEMPTS = 3
@@ -341,7 +430,7 @@ function getSearchResults ( _options, callback )
   debug( params )
 
   debug( 'getting results: ' + _options.currentPage )
-  _dasu.req( params, function ( err, res, body ) {
+  _request( params, function ( err, res, body ) {
     if ( err ) {
       callback( err )
     } else {
@@ -937,7 +1026,7 @@ function getVideoMetaData ( opts, callback )
 
   params.headers[ 'user-agent' ] = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_13_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.1.1 Safari/605.1.15'
 
-  _dasu.req( params, function ( err, res, body ) {
+  _request( params, function ( err, res, body ) {
     if ( err ) {
       callback( err )
     } else {
@@ -1159,7 +1248,7 @@ function getPlaylistMetaData ( opts, callback )
     'accept-language': `${hl}-${gl}`
   }
 
-  _dasu.req( params, function ( err, res, body ) {
+  _request( params, function ( err, res, body ) {
     if ( err ) {
       callback( err )
     } else {
